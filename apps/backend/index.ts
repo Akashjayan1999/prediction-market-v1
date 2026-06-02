@@ -2,11 +2,21 @@ import express from 'express';
 import cors from 'cors';
 import { middleware } from './middleware';
 import { prisma } from 'db';
-import { CreateOrderSchema } from './types/type';
+import { CreateOrderSchema, type Orderbook } from './types/type';
 const app = express();
 
 app.use(express.json());
 app.use(cors());
+
+function parseOrderbook(orderbook: unknown): Orderbook {
+    if (typeof orderbook === "string") {
+        return JSON.parse(orderbook);
+    }
+    if (orderbook && typeof orderbook === "object") {
+        return orderbook as Orderbook;
+    }
+    return {};
+}
 
 app.post("/buy",middleware, async (req, res) => {
     const {success,data} = CreateOrderSchema.safeParse(req.body);
@@ -29,14 +39,26 @@ app.post("/buy",middleware, async (req, res) => {
             return res.status(404).json({ error: "Market not found" });
         }
 
-        const yesOrderbook = JSON.parse(market.yesOrderbook as string);
-        const noOrderbook = JSON.parse(market.noOrderbook as string);
+        const yesOrderbook = parseOrderbook(market.yesOrderbook);
+        const noOrderbook = parseOrderbook(market.noOrderbook);
         
 
-        if (data.side == "yes") {
+        if (data.side == "yes" && data.type == "buy") {
             const usd = data.price * data.quantity;
             if (user.usdBalance < usd) {
                 return res.status(402).json({ error: "Insufficient balance" });
+            }
+
+            let leftQty = data.quantity;
+            let filledQty = 0;
+
+            const prices = Object.keys(yesOrderbook).sort((a: string, b: string) => Number(a) - Number(b));
+
+            for (const price of prices) {
+                if (Number(price) > data.price) {
+                        continue;
+                }
+                const { orders } = yesOrderbook[price]!;
             }
         }
 

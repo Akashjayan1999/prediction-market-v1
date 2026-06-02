@@ -7,3 +7,22 @@ export const CreateOrderSchema = z.object({
     price : z.int(),
     quantity: z.int()
 })
+
+export type Orderbook = {[key: string]: {
+    availableQty: number,
+    orders: { userId: string, qty: number, filledQty: number, originalOrderId: string, reverseOrder: boolean }[]
+}}
+
+
+export const SplitSchema = z.object({
+    marketId: z.string(),
+    amount: z.number() // 1 => 1
+})
+
+export const OnrampSchema = z.object({
+    amount: z.number() // amount in USD (e.g., 100.50)
+})
+
+export const OfframpSchema = z.object({
+    amount: z.number() // amount in USD (e.g., 100.50)
+})
