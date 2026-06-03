@@ -3,6 +3,7 @@ import cors from 'cors';
 import { middleware } from './middleware';
 import { prisma } from 'db';
 import { CreateOrderSchema, type Orderbook } from './types/type';
+import { uuid } from "uuidv4";
 const app = express();
 
 app.use(express.json());
@@ -24,7 +25,7 @@ app.post("/buy",middleware, async (req, res) => {
     if (!success) {
         return res.status(411).json({ error: "Invalid request body" });
     }
-    
+    const originalOrderId = uuid();
     await prisma.$transaction(async tx =>{
         const response = await tx.$queryRaw<{yesOrderbook: unknown, noOrderbook: unknown, id: string, totalQty: number}[]>`SELECT * FROM "Market" WHERE id=${data.marketId} FOR UPDATE;`;
         const userResponse = await tx.$queryRaw<{id: string, address: string, usdBalance: number}[]>`SELECT * FROM "User" WHERE id=${userId} FOR UPDATE;`;
@@ -50,7 +51,6 @@ app.post("/buy",middleware, async (req, res) => {
             }
 
             let leftQty = data.quantity;
-            let filledQty = 0;
 
             const prices = Object.keys(yesOrderbook).sort((a: string, b: string) => Number(a) - Number(b));
 
@@ -59,8 +59,236 @@ app.post("/buy",middleware, async (req, res) => {
                         continue;
                 }
                 const { orders } = yesOrderbook[price]!;
+
+                 for (const order of orders) {
+                     if (leftQty <= 0) break;
+
+                     const matchedQty = order.qty >= leftQty ? leftQty : order.qty;
+                        const reverseOrder = order.reverseOrder;
+                        if (!reverseOrder) {
+                            await tx.position.update({
+                                where: {
+                                    userId_marketId_type: {
+                                        userId: order.userId,
+                                        marketId: data.marketId,
+                                        type: "Yes"
+                                    }
+                                },
+                                data: {
+                                    qty: {
+                                        decrement: matchedQty 
+                                    }
+                                },
+                            })
+                            await tx.user.update({
+                                where: {
+                                    id: order.userId
+                                },
+                                data: {
+                                    usdBalance: {
+                                        increment: Number(price) * matchedQty
+                                    }
+                                }
+                            })
+                        } else {
+                            await tx.position.update({
+                                where: {
+                                    userId_marketId_type: {
+                                        userId: order.userId,
+                                        marketId: data.marketId,
+                                        type: "No"
+                                    }
+                                },
+                                data: {
+                                    qty: {
+                                        increment: matchedQty 
+                                    }
+                                },
+                            })
+                            await tx.user.update({
+                                where: {
+                                    id: order.userId
+                                },
+                                data: {
+                                    usdBalance: {
+                                        decrement: (100 - Number(price)) * matchedQty
+                                    }
+                                }
+                            })
+                        }
+                        await tx.position.upsert({
+                            where: {
+                                userId_marketId_type: {
+                                    userId,
+                                    marketId: data.marketId,
+                                    type: "Yes"
+                                }
+                            },
+                            update: {
+                                qty: {
+                                    increment: matchedQty 
+                                }
+                            },
+                            create: {
+                                userId,
+                                marketId: data.marketId,
+                                type: "Yes",
+                                qty: matchedQty
+                            }
+                        })
+
+                        await tx.user.update({
+                            where: {
+                                id: userId
+                            },
+                            data: {
+                                usdBalance: {
+                                    decrement: Number(price) * matchedQty
+                                }
+                            }
+                        })
+                        
+                        leftQty -= matchedQty;
+                        order.filledQty += matchedQty;
+                        yesOrderbook[price]!.availableQty -= matchedQty;
+
+
+                 }
             }
+
+            if (leftQty > 0) {
+                    const oppositePrice = 100 - data.price;
+                    if (!noOrderbook[oppositePrice]) {
+                        noOrderbook[oppositePrice] = { availableQty: 0, orders: [] };
+                    }
+                    
+                    noOrderbook[oppositePrice]!.availableQty += leftQty;
+                    noOrderbook[oppositePrice]!.orders.push({qty: leftQty, userId, filledQty: 0, originalOrderId, reverseOrder: true});   
+                }
         }
+
+        if (data.side == "yes" && data.type == "sell") {
+                const buyPrice = 100 - data.price;
+
+                const userPosition = await tx.position.findFirst({
+                    where: {
+                        userId: userId,
+                        marketId: data.marketId,
+                        type: "Yes"
+                    }
+                });
+
+                if (!userPosition || userPosition.qty < data.quantity) {
+                    throw new Error("Insufficient Yes position");
+                }
+
+                let leftQty = data.quantity;
+
+                const prices = Object.keys(noOrderbook).sort((a: string, b: string) => Number(a) - Number(b));
+
+                for (const price of prices) {
+                    if (Number(price) > buyPrice) {
+                        continue;
+                    }
+                    const { orders } = noOrderbook[price]!;
+                    
+                    for (const order of orders) {
+                        if (leftQty <= 0) break;
+                        
+                        const matchedQty = order.qty >= leftQty ? leftQty : order.qty;
+                        const reverseOrder = order.reverseOrder;
+                        if (!reverseOrder) {
+                            await tx.position.update({
+                                where: {
+                                    userId_marketId_type: {
+                                        userId: order.userId,
+                                        marketId: data.marketId,
+                                        type: "No"
+                                    }
+                                },
+                                data: {
+                                    qty: {
+                                        decrement: matchedQty 
+                                    }
+                                },
+                            })
+                            await tx.user.update({
+                                where: {
+                                    id: order.userId
+                                },
+                                data: {
+                                    usdBalance: {
+                                        increment: Number(price) * matchedQty
+                                    }
+                                }
+                            })
+                        } else {
+                            await tx.position.update({
+                                where: {
+                                    userId_marketId_type: {
+                                        userId: order.userId,
+                                        marketId: data.marketId,
+                                        type: "Yes"
+                                    }
+                                },
+                                data: {
+                                    qty: {
+                                        increment: matchedQty 
+                                    }
+                                },
+                            })
+                            await tx.user.update({
+                                where: {
+                                    id: order.userId
+                                },
+                                data: {
+                                    usdBalance: {
+                                        decrement: (100 - Number(price)) * matchedQty
+                                    }
+                                }
+                            })
+                        }
+                        await tx.position.update({
+                            where: {
+                                userId_marketId_type: {
+                                    userId,
+                                    marketId: data.marketId,
+                                    type: "Yes"
+                                }
+                            },
+                            data: {
+                                qty: {
+                                    decrement: matchedQty 
+                                }
+                            },
+                        })
+
+                        await tx.user.update({
+                            where: {
+                                id: userId
+                            },
+                            data: {
+                                usdBalance: {
+                                    increment: Number(price) * matchedQty
+                                }
+                            }
+                        })
+                        
+                        leftQty -= matchedQty;
+                        order.filledQty += matchedQty;
+                        noOrderbook[price]!.availableQty -= matchedQty;
+                    }
+                }
+
+                if (leftQty > 0) {
+                    if (!yesOrderbook[data.price]) {
+                        yesOrderbook[data.price] = { availableQty: 0, orders: [] };
+                    }
+                    
+                    yesOrderbook[data.price]!.availableQty += leftQty;
+                    yesOrderbook[data.price]!.orders.push({qty: leftQty, userId, filledQty: 0, originalOrderId, reverseOrder: false});   
+                }
+            }
 
         
 
